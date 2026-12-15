@@ -9,6 +9,7 @@ import sys
 import threading
 import tkinter as tk
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -23,12 +24,23 @@ except ImportError:  # The app still starts and keeps the file-picker fallback.
     DND_AVAILABLE = False
 
 from .analysis import LLMStatus, OpenAICompatibleClient
-from .domain import AnalysisReport, CueKind, ExamCue
+from .domain import AnalysisReport, CueKind, ExamCue, QuizQuestion
 from .media import MediaPreparationError, expand_youtube_urls
 from .pipeline import ExamCuePipeline, PipelineCancelled, PipelineConfig
 from .reporting import ANALYSIS_METHOD_LABELS, KIND_LABELS
+from .review import (
+    TopicStat,
+    generate_review_questions,
+    load_attempts,
+    load_practice_questions,
+    order_practice,
+    record_attempt,
+    related_segments,
+    review_list,
+)
 from .transcription import cuda_diagnostics, test_cuda_transcription
 from .tutor import (
+    KnowledgeChunk,
     KnowledgeIndex,
     OpenAICompatibleEmbedder,
     TutorAnswer,
@@ -480,6 +492,19 @@ class ExamCueApp(AppTk):
             font=("Segoe UI", 11),
         )
         self.style.map("TCheckbutton", background=[("active", colors["surface"])])
+        self.style.configure(
+            "TRadiobutton",
+            background=colors["surface"],
+            foreground=colors["text"],
+            font=("Segoe UI", 11),
+        )
+        self.style.map("TRadiobutton", background=[("active", colors["surface"])])
+        self.style.configure(
+            "Question.TLabel",
+            background=colors["surface"],
+            foreground=colors["text"],
+            font=("Segoe UI", 13, "bold"),
+        )
         self.style.configure("TNotebook", background=colors["background"], borderwidth=0)
         self.style.configure(
             "TNotebook.Tab",
@@ -561,20 +586,18 @@ class ExamCueApp(AppTk):
             self._render_results(self.report)
         if hasattr(self, "settings_canvas"):
             self.settings_canvas.configure(background=colors["surface"])
-        if hasattr(self, "quiz_text"):
-            self.quiz_text.configure(
-                background=colors["input"],
-                foreground=colors["text"],
-                insertbackground=colors["text"],
-            )
-        if hasattr(self, "tutor_text"):
-            self.tutor_text.configure(
-                background=colors["input"],
-                foreground=colors["text"],
-                insertbackground=colors["text"],
-            )
-            self.tutor_text.tag_configure("link", foreground=colors["accent"], underline=True)
-            self.tutor_text.tag_configure("muted", foreground=colors["muted"])
+        for name in ("practice_feedback", "tutor_text"):
+            if hasattr(self, name):
+                widget = getattr(self, name)
+                widget.configure(
+                    background=colors["input"],
+                    foreground=colors["text"],
+                    insertbackground=colors["text"],
+                )
+                widget.tag_configure("link", foreground=colors["accent"], underline=True)
+                widget.tag_configure("muted", foreground=colors["muted"])
+                widget.tag_configure("good", foreground=colors["accent"])
+                widget.tag_configure("bad", foreground=colors["danger"])
         self.theme_button.configure(text="☀  淺色" if self.theme_name == "dark" else "☾  深色")
         _set_native_title_bar(self, self.theme_name == "dark")
 
@@ -659,12 +682,14 @@ class ExamCueApp(AppTk):
         self.results_tab = ttk.Frame(self.notebook, padding=18, style="Card.TFrame")
         self.quiz_tab = ttk.Frame(self.notebook, padding=18, style="Card.TFrame")
         self.tutor_tab = ttk.Frame(self.notebook, padding=18, style="Card.TFrame")
+        self.weak_tab = ttk.Frame(self.notebook, padding=18, style="Card.TFrame")
         self.notebook.add(input_tab, text="1  加入課程來源")
         self.notebook.add(settings_tab, text="2  調整分析設定")
         self.notebook.add(self.run_tab, text="3  開始課程分析")
         self.notebook.add(self.results_tab, text="4  查看分析結果")
         self.notebook.add(self.quiz_tab, text="5  練習選擇題")
         self.notebook.add(self.tutor_tab, text="6  家教問答")
+        self.notebook.add(self.weak_tab, text="7  弱點複習")
 
         self._build_input_tab(input_tab)
         self._build_scrollable_settings_tab(settings_tab)
@@ -672,6 +697,7 @@ class ExamCueApp(AppTk):
         self._build_results_tab(self.results_tab)
         self._build_quiz_tab(self.quiz_tab)
         self._build_tutor_tab(self.tutor_tab)
+        self._build_weak_tab(self.weak_tab)
 
     def _build_input_tab(self, parent: ttk.Frame) -> None:
         intro = ttk.Frame(parent, padding=18, style="SoftCard.TFrame")
@@ -964,18 +990,337 @@ class ExamCueApp(AppTk):
         self.llm_details.grid_remove()
 
     def _build_quiz_tab(self, parent: ttk.Frame) -> None:
-        ttk.Label(parent, text="考點練習題", style="Heading.TLabel").pack(anchor="w")
-        self.quiz_text = tk.Text(
-            parent,
-            wrap="word",
-            font=("Segoe UI", 11),
-            relief="flat",
-            padx=18,
-            pady=16,
+        self.practice_questions: list[QuizQuestion] = []
+        self.practice_position = 0
+        self.practice_project: Path | None = None
+        self.practice_worker: threading.Thread | None = None
+        self._link_count = 0
+        header = ttk.Frame(parent, style="Card.TFrame")
+        header.pack(fill="x")
+        ttk.Label(header, text="考點練習題", style="Heading.TLabel").pack(side="left")
+        ttk.Button(header, text="重新載入題庫", command=self._load_practice).pack(side="right")
+        self.practice_status_var = tk.StringVar(
+            value="分析完成後題目會出現在這裡；答錯的考點會記入「弱點複習」。"
         )
-        self.quiz_text.pack(fill="both", expand=True, pady=(12, 0))
-        self.quiz_text.insert("1.0", "分析完成後，LLM 產生的四選一題目會顯示在這裡。")
-        self.quiz_text.configure(state="disabled")
+        ttk.Label(parent, textvariable=self.practice_status_var, style="CardMuted.TLabel").pack(
+            anchor="w", pady=(4, 0)
+        )
+        self.practice_question_var = tk.StringVar()
+        self.practice_question_label = ttk.Label(
+            parent,
+            textvariable=self.practice_question_var,
+            style="Question.TLabel",
+            wraplength=900,
+            justify="left",
+        )
+        self.practice_question_label.pack(anchor="w", fill="x", pady=(14, 6))
+        parent.bind(
+            "<Configure>",
+            lambda event: self.practice_question_label.configure(
+                wraplength=max(event.width - 40, 300)
+            ),
+        )
+        self.practice_choice = tk.IntVar(value=-1)
+        self.practice_option_vars = [tk.StringVar() for _ in range(4)]
+        self.practice_option_buttons = [
+            ttk.Radiobutton(parent, textvariable=variable, variable=self.practice_choice, value=i)
+            for i, variable in enumerate(self.practice_option_vars)
+        ]
+        for button in self.practice_option_buttons:
+            button.pack(anchor="w", pady=2)
+        actions = ttk.Frame(parent, style="Card.TFrame")
+        actions.pack(fill="x", pady=(10, 0))
+        self.practice_submit_button = ttk.Button(
+            actions, text="提交答案", style="Accent.TButton", command=self._submit_practice
+        )
+        self.practice_submit_button.pack(side="left")
+        self.practice_next_button = ttk.Button(actions, text="下一題", command=self._next_practice)
+        self.practice_next_button.pack(side="left", padx=(8, 0))
+        self.practice_feedback = tk.Text(
+            parent, wrap="word", font=("Segoe UI", 11), relief="flat", padx=18, pady=14, height=8
+        )
+        self.practice_feedback.pack(fill="both", expand=True, pady=(12, 0))
+        self.practice_feedback.configure(state="disabled")
+        self._show_practice_question()
+
+    def _project_dir(self) -> Path:
+        return Path(self.output_dir_var.get().strip()).expanduser()
+
+    def _llm_client(self) -> OpenAICompatibleClient:
+        return OpenAICompatibleClient(
+            self.endpoint_var.get().strip(),
+            self.llm_model_var.get().strip(),
+            self.api_key_var.get().strip(),
+        )
+
+    def _load_practice(self) -> None:
+        project_dir = self._project_dir()
+        self.practice_project = project_dir
+        self.practice_questions = order_practice(
+            load_practice_questions(project_dir), load_attempts(project_dir)
+        )
+        self.practice_position = 0
+        self._show_practice_question()
+
+    def _show_practice_question(self) -> None:
+        self._set_feedback([])
+        self.practice_choice.set(-1)
+        if not self.practice_questions:
+            self.practice_question_var.set("目前沒有題目。請先完成分析並啟用『依考點生成四選一題目』。")
+            for variable, button in zip(
+                self.practice_option_vars, self.practice_option_buttons, strict=True
+            ):
+                variable.set("")
+                button.state(["disabled"])
+            self.practice_submit_button.state(["disabled"])
+            self.practice_next_button.state(["disabled"])
+            return
+        question = self.practice_questions[self.practice_position]
+        self.practice_question_var.set(
+            f"{self.practice_position + 1}. {question.question}"
+        )
+        for index, (variable, button) in enumerate(
+            zip(self.practice_option_vars, self.practice_option_buttons, strict=True)
+        ):
+            variable.set(f"{chr(65 + index)}. {question.options[index]}")
+            button.state(["!disabled"])
+        self.practice_submit_button.state(["!disabled"])
+        self.practice_next_button.state(["!disabled"])
+        self._update_practice_status()
+
+    def _update_practice_status(self) -> None:
+        attempts = load_attempts(self.practice_project or self._project_dir())
+        wrong = sum(1 for attempt in attempts if not attempt.correct)
+        self.practice_status_var.set(
+            f"第 {self.practice_position + 1}／{len(self.practice_questions)} 題（需要複習的考點排在前面）"
+            f"｜本專案累計作答 {len(attempts)} 次，答錯 {wrong} 次"
+        )
+
+    def _submit_practice(self) -> None:
+        choice = self.practice_choice.get()
+        if choice < 0 or not self.practice_questions:
+            return
+        project_dir = self.practice_project or self._project_dir()
+        question = self.practice_questions[self.practice_position]
+        attempt = record_attempt(project_dir, question, choice)
+        for button in self.practice_option_buttons:
+            button.state(["disabled"])
+        self.practice_submit_button.state(["disabled"])
+        answer = f"{chr(65 + question.answer_index)}. {question.options[question.answer_index]}"
+        lines: list[tuple[str, object]] = []
+        if attempt.correct:
+            lines.append(("✓ 答對了\n", ("good",)))
+        else:
+            lines.append((f"✗ 答錯了，正確答案是 {answer}\n", ("bad",)))
+        lines.append((f"解析：{question.explanation}\n", ()))
+        lines.append(("老師講解：", ()))
+        cue_chunk = self._question_chunk(project_dir, question)
+        lines.append((cue_chunk.location, cue_chunk.link))
+        self._set_feedback(lines)
+        self._update_practice_status()
+        self._refresh_weak_list()
+        if not attempt.correct and not (self.practice_worker and self.practice_worker.is_alive()):
+            client = self._llm_client()
+
+            def worker() -> None:
+                try:
+                    index = self._tutor_knowledge_index(project_dir, client)
+                    chunks = related_segments(index, question)
+                except Exception:  # noqa: BLE001 - related moments are optional
+                    chunks = []
+                self.events.put(("practice_related", (question, chunks)))
+
+            self.practice_worker = threading.Thread(target=worker, daemon=True)
+            self.practice_worker.start()
+
+    def _question_chunk(self, project_dir: Path, question: QuizQuestion) -> KnowledgeChunk:
+        url = ""
+        report_path = project_dir / "report.json"
+        if report_path.exists():
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                for source in report.get("sources", []):
+                    if source.get("item_id") == question.source_id:
+                        url = str(source.get("webpage_url") or "")
+            except (OSError, ValueError):
+                pass
+        return KnowledgeChunk(
+            "question",
+            "cue",
+            question.source_id,
+            question.source_title,
+            question.cue_title,
+            question.start,
+            url=url,
+        )
+
+    def _show_practice_related(self, payload: object) -> None:
+        question, chunks = payload  # type: ignore[misc]
+        if not self.practice_questions or not chunks:
+            return
+        if self.practice_questions[self.practice_position] is not question:
+            return  # the student already moved on
+        cue_location = (question.source_id, int(question.start))
+        chunks = [
+            chunk
+            for chunk in chunks
+            if chunk.start is None or (chunk.source_id, int(chunk.start)) != cue_location
+        ]
+        if not chunks:
+            return
+        lines: list[tuple[str, object]] = [("相關片段：\n", ())]
+        lines.extend((chunk.location, chunk.link) for chunk in chunks)
+        self._set_feedback(lines, append=True)
+
+    def _set_feedback(self, lines: list[tuple[str, object]], append: bool = False) -> None:
+        """Write (text, tags) pairs; a str in place of tags makes the text a link to it."""
+        text = self.practice_feedback
+        text.configure(state="normal")
+        if not append:
+            text.delete("1.0", "end")
+        for value, extra in lines:
+            if isinstance(extra, str):
+                self._insert_link(text, value, extra)
+                text.insert("end", "\n")
+            else:
+                text.insert("end", value, extra)
+        text.configure(state="disabled")
+
+    def _insert_link(self, text: tk.Text, label: str, url: str) -> None:
+        if not url:
+            text.insert("end", label, ("muted",))
+            return
+        tag = f"link-{self._link_count}"
+        self._link_count += 1
+        text.insert("end", label, ("link", tag))
+        text.tag_bind(tag, "<Button-1>", lambda _event: webbrowser.open(url))
+        text.tag_bind(tag, "<Enter>", lambda _event: text.configure(cursor="hand2"))
+        text.tag_bind(tag, "<Leave>", lambda _event: text.configure(cursor=""))
+
+    def _next_practice(self) -> None:
+        if not self.practice_questions:
+            return
+        self.practice_position += 1
+        if self.practice_position >= len(self.practice_questions):
+            self._load_practice()  # a new round starts with the topics that now need review
+            return
+        self._show_practice_question()
+
+    def _build_weak_tab(self, parent: ttk.Frame) -> None:
+        self.weak_rows: dict[str, TopicStat] = {}
+        self.weak_worker: threading.Thread | None = None
+        header = ttk.Frame(parent, style="Card.TFrame")
+        header.pack(fill="x")
+        ttk.Label(header, text="弱點複習", style="Heading.TLabel").pack(side="left")
+        self.weak_generate_button = ttk.Button(
+            header,
+            text="針對弱點再出題",
+            style="Accent.TButton",
+            command=self._generate_weak_questions,
+        )
+        self.weak_generate_button.pack(side="right")
+        ttk.Button(header, text="重新整理", command=self._refresh_weak_list).pack(
+            side="right", padx=(0, 8)
+        )
+        self.weak_status_var = tk.StringVar(
+            value="依答錯率與距離上次練習的時間排序；答錯後連續答對兩次才算掌握。雙擊可開啟影片片段。"
+        )
+        ttk.Label(parent, textvariable=self.weak_status_var, style="CardMuted.TLabel").pack(
+            anchor="w", pady=(4, 8)
+        )
+        columns = ("topic", "location", "attempts", "error", "last", "state")
+        self.weak_list = ttk.Treeview(parent, columns=columns, show="headings", selectmode="browse")
+        for column, label, width, anchor in (
+            ("topic", "考點", 360, "w"),
+            ("location", "來源", 260, "w"),
+            ("attempts", "作答", 60, "center"),
+            ("error", "答錯率", 80, "center"),
+            ("last", "上次作答", 140, "center"),
+            ("state", "狀態", 90, "center"),
+        ):
+            self.weak_list.heading(column, text=label)
+            self.weak_list.column(column, width=width, anchor=anchor, stretch=column == "topic")
+        self.weak_list.pack(fill="both", expand=True)
+        self.weak_list.bind("<Double-1>", self._open_weak_row)
+
+    def _refresh_weak_list(self) -> None:
+        project_dir = self._project_dir()
+        topics = review_list(load_attempts(project_dir))
+        self.weak_list.delete(*self.weak_list.get_children())
+        self.weak_rows.clear()
+        now = datetime.now()
+        due = 0
+        for stat in topics:
+            needs = stat.needs_review(now)
+            due += needs
+            iid = self.weak_list.insert(
+                "",
+                "end",
+                values=(
+                    stat.cue_title,
+                    f"{stat.source_title} {seconds_to_timestamp(stat.start)}",
+                    stat.attempts,
+                    f"{stat.error_rate:.0%}",
+                    stat.last_answered.strftime("%m/%d %H:%M"),
+                    "需複習" if needs else "已掌握",
+                ),
+            )
+            self.weak_rows[iid] = stat
+        if topics:
+            self.weak_status_var.set(
+                f"已練習 {len(topics)} 個考點，其中 {due} 個需要複習。雙擊可開啟老師講解的片段。"
+            )
+
+    def _open_weak_row(self, _event: object = None) -> None:
+        selection = self.weak_list.selection()
+        stat = self.weak_rows.get(selection[0]) if selection else None
+        if stat is None:
+            return
+        question = QuizQuestion(
+            "", ["", "", "", ""], 0, "", stat.source_id, stat.source_title, stat.start, stat.cue_title
+        )
+        link = self._question_chunk(self._project_dir(), question).link
+        if link:
+            webbrowser.open(link)
+
+    def _generate_weak_questions(self) -> None:
+        if self.weak_worker and self.weak_worker.is_alive():
+            return
+        project_dir = self._project_dir()
+        now = datetime.now()
+        topics = [stat for stat in review_list(load_attempts(project_dir)) if stat.needs_review(now)]
+        if not topics:
+            messagebox.showinfo("弱點複習", "目前沒有需要複習的考點，先到「練習選擇題」作答吧。")
+            return
+        topics = topics[:5]
+        client = self._llm_client()
+        language = self.output_language_var.get().strip() or "繁體中文"
+        self.weak_generate_button.configure(text="出題中…", state="disabled")
+        self.weak_status_var.set(f"正在為 {len(topics)} 個弱點考點出新題目並審查…")
+
+        def worker() -> None:
+            try:
+                questions = generate_review_questions(project_dir, topics, client, language)
+                self.events.put(("weak_quiz", len(questions)))
+            except Exception as exc:  # noqa: BLE001 - surface provider errors in the UI
+                self.events.put(("weak_quiz_error", str(exc)))
+
+        self.weak_worker = threading.Thread(target=worker, daemon=True)
+        self.weak_worker.start()
+
+    def _show_weak_questions(self, count: int) -> None:
+        self.weak_generate_button.configure(text="針對弱點再出題", state="normal")
+        if not count:
+            self.weak_status_var.set("審查後沒有可用的新題目；可以換用較強的模型再試一次。")
+            return
+        self.weak_status_var.set(f"已新增 {count} 題弱點複習題，排在練習題最前面。")
+        self._load_practice()
+        self.notebook.select(self.quiz_tab)
+
+    def _show_weak_error(self, detail: str) -> None:
+        self.weak_generate_button.configure(text="針對弱點再出題", state="normal")
+        self.weak_status_var.set("出題失敗")
+        messagebox.showerror("弱點複習出題失敗", detail)
 
     def _build_tutor_tab(self, parent: ttk.Frame) -> None:
         self.tutor_index: KnowledgeIndex | None = None
@@ -1008,21 +1353,16 @@ class ExamCueApp(AppTk):
         self.tutor_text.tag_configure("question", font=("Segoe UI", 11, "bold"))
         self.tutor_text.insert("1.0", "完成課程分析後，在上方輸入問題，例如「GMM 背景相減怎麼更新？」")
         self.tutor_text.configure(state="disabled")
-        self._tutor_link_count = 0
 
     def _ask_tutor(self) -> None:
         question = self.tutor_question_var.get().strip()
         if not question or (self.tutor_worker and self.tutor_worker.is_alive()):
             return
-        project_dir = Path(self.output_dir_var.get().strip()).expanduser()
+        project_dir = self._project_dir()
         if not (project_dir / "transcripts").exists():
             messagebox.showinfo("家教問答", "這個專案還沒有逐字稿，請先完成課程分析。")
             return
-        client = OpenAICompatibleClient(
-            self.endpoint_var.get().strip(),
-            self.llm_model_var.get().strip(),
-            self.api_key_var.get().strip(),
-        )
+        client = self._llm_client()
         language = self.output_language_var.get().strip() or "繁體中文"
         self.tutor_ask_button.configure(text="思考中…", state="disabled")
         self.tutor_status_var.set("正在檢索課程資料並產生回答…")
@@ -1069,23 +1409,14 @@ class ExamCueApp(AppTk):
         self.tutor_question_var.set("")
         text = self.tutor_text
         text.configure(state="normal")
-        if self._tutor_link_count == 0 and not text.tag_ranges("question"):
+        if not text.tag_ranges("question"):
             text.delete("1.0", "end")
         text.insert("end", f"問：{answer.question}\n", ("question",))
         text.insert("end", f"{answer.answer}\n")
         for citation in answer.citations:
             label = f"[{citation.number}] {citation.chunk.location}"
-            link = citation.chunk.link
-            if link:
-                tag = f"link-{self._tutor_link_count}"
-                self._tutor_link_count += 1
-                text.insert("end", label, ("link", tag))
-                text.tag_bind(tag, "<Button-1>", lambda _event, url=link: webbrowser.open(url))
-                text.tag_bind(tag, "<Enter>", lambda _event: text.configure(cursor="hand2"))
-                text.tag_bind(tag, "<Leave>", lambda _event: text.configure(cursor=""))
-                text.insert("end", "\n")
-            else:
-                text.insert("end", f"{label}\n", ("muted",))
+            self._insert_link(text, label, citation.chunk.link)
+            text.insert("end", "\n")
         if answer.removed_citations:
             removed = ", ".join(str(number) for number in answer.removed_citations)
             text.insert("end", f"已移除不存在的出處：{removed}\n", ("muted",))
@@ -1564,6 +1895,11 @@ class ExamCueApp(AppTk):
 
     def _notebook_changed(self, _event: object = None) -> None:
         self._update_run_summary()
+        selected = self.notebook.select()
+        if selected == str(self.quiz_tab) and self.practice_project != self._project_dir():
+            self._load_practice()
+        elif selected == str(self.weak_tab):
+            self._refresh_weak_list()
 
     def _update_run_summary(self) -> None:
         if not hasattr(self, "run_source_count_var"):
@@ -1713,6 +2049,12 @@ class ExamCueApp(AppTk):
                     self._show_tutor_answer(payload)
                 elif event == "tutor_error":
                     self._show_tutor_error(str(payload))
+                elif event == "practice_related":
+                    self._show_practice_related(payload)
+                elif event == "weak_quiz":
+                    self._show_weak_questions(int(payload))  # type: ignore[arg-type]
+                elif event == "weak_quiz_error":
+                    self._show_weak_error(str(payload))
         except queue.Empty:
             pass
         self.after(150, self._poll_events)
@@ -1766,7 +2108,8 @@ class ExamCueApp(AppTk):
         assert isinstance(payload, AnalysisReport)
         self.report = payload
         self._render_results(payload)
-        self._render_quiz(payload)
+        self._load_practice()
+        self._refresh_weak_list()
         self.open_report_button.configure(state="normal")
         self.progress_bar.stop()
         self.progress_bar.configure(mode="determinate")
@@ -1776,30 +2119,6 @@ class ExamCueApp(AppTk):
         self._finish_state(f"完成：找到 {len(payload.cues)} 個項目")
         if payload.warnings and self.show_completion_warnings_var.get():
             messagebox.showwarning("分析完成，但有警告", "\n".join(dict.fromkeys(payload.warnings)))
-
-    def _render_quiz(self, report: AnalysisReport) -> None:
-        self.quiz_text.configure(state="normal")
-        self.quiz_text.delete("1.0", "end")
-        if not report.quiz_questions:
-            self.quiz_text.insert(
-                "1.0",
-                "目前沒有題目。請確認已啟用 LLM 與『分析完成後依考點生成四選一題目』。",
-            )
-        else:
-            blocks: list[str] = []
-            for number, question in enumerate(report.quiz_questions, start=1):
-                options = "\n".join(
-                    f"   {chr(65 + index)}. {option}"
-                    for index, option in enumerate(question.options)
-                )
-                blocks.append(
-                    f"{number}. {question.question}\n{options}\n\n"
-                    f"答案：{chr(65 + question.answer_index)}\n"
-                    f"解析：{question.explanation}\n"
-                    f"來源：{question.source_title} {seconds_to_timestamp(question.start)}"
-                )
-            self.quiz_text.insert("1.0", "\n\n".join(blocks))
-        self.quiz_text.configure(state="disabled")
 
     def _finish_state(self, message: str) -> None:
         self.progress_bar.stop()

@@ -49,18 +49,28 @@ def generate_quiz(
     cache_dir: Path | None = None,
     review: bool = True,
     reviewer_client: OpenAICompatibleClient | None = None,
+    previous_questions: list[QuizQuestion] | None = None,
 ) -> QuizGeneration:
     """Create one question per cue; with ``review`` each draft passes a reviewer first.
 
     The reviewer may be a different model (``reviewer_client``). A draft the reviewer asks to
     revise goes back to the writer with the feedback, at most ``MAX_REVISIONS`` times.
+    ``previous_questions`` (for example from weak-point review) are shown to the writer for
+    their own cue so it writes a different question; an identical one is rejected.
     """
     selected = sorted(cues, key=lambda cue: -cue.confidence)[: max(max_questions, 0)]
     if not selected:
         return QuizGeneration()
     reviewer = reviewer_client or client
+    previous = previous_questions or []
     cache_path = _quiz_cache_path(
-        selected, client, reviewer if review else None, output_language, max_questions, cache_dir
+        selected,
+        client,
+        reviewer if review else None,
+        output_language,
+        max_questions,
+        cache_dir,
+        [question.question for question in previous],
     )
     if cache_path and cache_path.exists():
         try:
@@ -72,10 +82,15 @@ def generate_quiz(
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             pass
     result = QuizGeneration()
-    seen_questions: set[str] = set()
+    seen_questions = {question.question.casefold() for question in previous}
     for cue in selected:
+        asked = [
+            question.question
+            for question in previous
+            if question.source_id == cue.source_id and question.cue_title == cue.title
+        ]
         question, outcome = _question_for_cue(
-            cue, client, reviewer if review else None, output_language
+            cue, client, reviewer if review else None, output_language, asked
         )
         if question is not None:
             normalized_question = question.question.casefold()
@@ -108,6 +123,7 @@ def _question_for_cue(
     writer: OpenAICompatibleClient,
     reviewer: OpenAICompatibleClient | None,
     output_language: str,
+    asked: list[str] | None = None,
 ) -> tuple[QuizQuestion | None, QuizReview]:
     outcome = QuizReview(
         cue_title=cue.title,
@@ -136,6 +152,12 @@ def _question_for_cue(
             "explanation must be traceable to this cue alone.\n"
             f"Verified cue:\n{cue_json}"
         )
+        if asked:
+            prompt += (
+                "\nThe student already practised these questions on this cue. Test the same "
+                "point from a different angle and do not repeat them:\n"
+                + json.dumps(asked, ensure_ascii=False)
+            )
         if previous_draft is not None:
             prompt += (
                 "\nYour previous draft was rejected by a reviewer. Rewrite it to fix the "
@@ -238,6 +260,7 @@ def _quiz_cache_path(
     output_language: str,
     max_questions: int,
     cache_dir: Path | None,
+    previous_questions: list[str] | None = None,
 ) -> Path | None:
     if cache_dir is None:
         return None
@@ -247,6 +270,7 @@ def _quiz_cache_path(
         "max_questions": max_questions,
         "model": _model_identity(client),
         "reviewer": _model_identity(reviewer) if reviewer else None,
+        "previous": previous_questions or [],
         "cues": [cue.to_dict() for cue in cues],
     }
     digest = hashlib.sha256(
