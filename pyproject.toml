@@ -10,8 +10,10 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "av>=11,<17",
+  "faiss-cpu>=1.9,<2",
   "faster-whisper>=1.1,<2",
   "yt-dlp>=2025.1",
+  "numpy>=1.26",
   "Pillow>=10,<13",
   "pypdf>=5,<7",
   "python-pptx>=1,<2",

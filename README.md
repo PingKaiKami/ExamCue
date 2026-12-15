@@ -43,6 +43,10 @@ LLM 語意判斷（失敗時使用保守規則式備援）
 - 每題先經審查者（Reflection）檢查：答案是否有考點證據支持、是否只有一個正確選項、
   錯誤選項是否合理。需要修改時把意見交回出題者，最多修正 2 輪；無法修正或審查失敗的
   題目會淘汰，每題的審查過程與淘汰原因記錄於 `quiz_review.json`
+- 第六個頁籤「家教問答」：把逐字稿（約 90–120 秒一段）、畫面描述、教材與考點建成課程
+  知識庫，以向量（FAISS）＋關鍵字混合檢索，只根據檢索到的段落回答並標註出處；
+  不存在的出處會被移除，沒有可驗證出處時直接說明資料不足。出處可點擊跳到影片時間點，
+  問答紀錄寫入 `tutor_history.jsonl`
 - 支援淺色／深色主題，包含原生 Windows 標題列
 - 右上角齒輪設定可調整逐字稿分段、主題與分析完成後的介面行為，偏好會自動保存
 - 設定頁會檢查 NVIDIA GPU、CUDA 12 cuBLAS 與 cuDNN 9，並可載入目前選擇的 Whisper
@@ -107,6 +111,7 @@ LLM 語意判斷（失敗時使用保守規則式備援）
 | 定時影片取幀 | V2 已完成 | PyAV 取幀、可調分鐘間隔、保存原圖並支援多模態 LLM 描述 |
 | 選擇題題庫 | V2 已完成 | 依已驗證考點產生四選一題目、答案、解析與來源 |
 | Reflection 出題審查 | 已完成 | 出題者 → 審查者 → 最多 2 輪修正或淘汰，記錄審查結果 |
+| RAG 家教問答 | 已完成 | EmbeddingGemma＋FAISS＋關鍵字混合檢索、引用檢查、可跳轉時間戳 |
 | Speaker diarization | 預留接口 | 目前仍將全部語音視為老師 |
 
 ## 系統需求
@@ -332,6 +337,15 @@ ExamCue，讓程式載入新增的 DLL。
 
 ## LLM 設定
 
+### 家教問答的 embedding 模型
+
+家教問答透過 LLM server 的 `/embeddings` API 取得向量，ExamCue 本身不載入 embedding
+模型。請在 LM Studio 或 Ollama（`ollama pull embeddinggemma`）另外載入 EmbeddingGemma；
+系統會從 `/models` 自動選擇名稱含 `embeddinggemma` 或 `embed` 的模型，並套用
+EmbeddingGemma 的查詢／文件前綴。找不到 embedding 模型時會改用純關鍵字檢索，並在
+頁面上註明。段落向量依內容雜湊快取於 `cache/knowledge-embeddings-*.npz`，再次提問或
+重新分析後只會計算新增或變更的段落。自動選擇聊天模型時會略過 embedding 模型。
+
 ### 本機自動偵測
 
 選擇「本機自動偵測（LM Studio／Ollama）」即可。ExamCue 依序嘗試：
@@ -396,6 +410,7 @@ project/
   report.md       # 適合閱讀的報告
   quiz.json       # 結構化選擇題、答案、解析與來源
   quiz_review.json # 每題審查結果（pass／reject）、修正次數與原因
+  tutor_history.jsonl # 家教問答紀錄（問題、回答、出處、被移除的出處）
   quiz.md         # 適合閱讀的選擇題題庫
   run_metrics.json # 最近一次執行的模型、影片長度、各階段耗時與快取統計
   run_history.jsonl # 每次執行的效能歷史紀錄，每行一筆 JSON

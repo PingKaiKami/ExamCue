@@ -124,7 +124,13 @@ class OpenAICompatibleClient:
             try:
                 payload = self._request_json(f"{endpoint}/models", method="GET", timeout=3)
                 models = payload.get("data") or []
-                model = self.requested_model or (models[0].get("id") if models else "")
+                # Auto-pick a chat model; an embedding model loaded for the tutor cannot chat.
+                chat_models = [
+                    str(item.get("id") or "")
+                    for item in models
+                    if "embed" not in str(item.get("id") or "").casefold()
+                ]
+                model = self.requested_model or (chat_models[0] if chat_models else "")
                 if model:
                     self.status = LLMStatus(endpoint=endpoint, model=str(model))
                     return self.status

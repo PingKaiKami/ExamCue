@@ -8,6 +8,7 @@ import re
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -27,6 +28,14 @@ from .media import MediaPreparationError, expand_youtube_urls
 from .pipeline import ExamCuePipeline, PipelineCancelled, PipelineConfig
 from .reporting import ANALYSIS_METHOD_LABELS, KIND_LABELS
 from .transcription import cuda_diagnostics, test_cuda_transcription
+from .tutor import (
+    KnowledgeIndex,
+    OpenAICompatibleEmbedder,
+    TutorAnswer,
+    answer_question,
+    build_knowledge_chunks,
+    log_answer,
+)
 from .util import seconds_to_timestamp
 
 LLM_PROVIDERS = {
@@ -558,6 +567,14 @@ class ExamCueApp(AppTk):
                 foreground=colors["text"],
                 insertbackground=colors["text"],
             )
+        if hasattr(self, "tutor_text"):
+            self.tutor_text.configure(
+                background=colors["input"],
+                foreground=colors["text"],
+                insertbackground=colors["text"],
+            )
+            self.tutor_text.tag_configure("link", foreground=colors["accent"], underline=True)
+            self.tutor_text.tag_configure("muted", foreground=colors["muted"])
         self.theme_button.configure(text="☀  淺色" if self.theme_name == "dark" else "☾  深色")
         _set_native_title_bar(self, self.theme_name == "dark")
 
@@ -641,17 +658,20 @@ class ExamCueApp(AppTk):
         self.run_tab = ttk.Frame(self.notebook, padding=18, style="Card.TFrame")
         self.results_tab = ttk.Frame(self.notebook, padding=18, style="Card.TFrame")
         self.quiz_tab = ttk.Frame(self.notebook, padding=18, style="Card.TFrame")
+        self.tutor_tab = ttk.Frame(self.notebook, padding=18, style="Card.TFrame")
         self.notebook.add(input_tab, text="1  加入課程來源")
         self.notebook.add(settings_tab, text="2  調整分析設定")
         self.notebook.add(self.run_tab, text="3  開始課程分析")
         self.notebook.add(self.results_tab, text="4  查看分析結果")
         self.notebook.add(self.quiz_tab, text="5  練習選擇題")
+        self.notebook.add(self.tutor_tab, text="6  家教問答")
 
         self._build_input_tab(input_tab)
         self._build_scrollable_settings_tab(settings_tab)
         self._build_run_tab(self.run_tab)
         self._build_results_tab(self.results_tab)
         self._build_quiz_tab(self.quiz_tab)
+        self._build_tutor_tab(self.tutor_tab)
 
     def _build_input_tab(self, parent: ttk.Frame) -> None:
         intro = ttk.Frame(parent, padding=18, style="SoftCard.TFrame")
@@ -956,6 +976,127 @@ class ExamCueApp(AppTk):
         self.quiz_text.pack(fill="both", expand=True, pady=(12, 0))
         self.quiz_text.insert("1.0", "分析完成後，LLM 產生的四選一題目會顯示在這裡。")
         self.quiz_text.configure(state="disabled")
+
+    def _build_tutor_tab(self, parent: ttk.Frame) -> None:
+        self.tutor_index: KnowledgeIndex | None = None
+        self.tutor_index_key: tuple[str, int] | None = None
+        self.tutor_worker: threading.Thread | None = None
+        ttk.Label(parent, text="家教問答", style="Heading.TLabel").pack(anchor="w")
+        self.tutor_status_var = tk.StringVar(
+            value="只根據目前專案的逐字稿、畫面描述、教材與考點回答，並附上影片時間戳。"
+        )
+        ttk.Label(parent, textvariable=self.tutor_status_var, style="CardMuted.TLabel").pack(
+            anchor="w", pady=(4, 0)
+        )
+        ask_row = ttk.Frame(parent, style="Card.TFrame")
+        ask_row.pack(fill="x", pady=(12, 0))
+        self.tutor_question_var = tk.StringVar()
+        question_entry = ttk.Entry(ask_row, textvariable=self.tutor_question_var)
+        question_entry.pack(side="left", fill="x", expand=True)
+        question_entry.bind("<Return>", lambda _event: self._ask_tutor())
+        self.tutor_ask_button = ttk.Button(ask_row, text="提問", command=self._ask_tutor)
+        self.tutor_ask_button.pack(side="left", padx=(8, 0))
+        self.tutor_text = tk.Text(
+            parent,
+            wrap="word",
+            font=("Segoe UI", 11),
+            relief="flat",
+            padx=18,
+            pady=16,
+        )
+        self.tutor_text.pack(fill="both", expand=True, pady=(12, 0))
+        self.tutor_text.tag_configure("question", font=("Segoe UI", 11, "bold"))
+        self.tutor_text.insert("1.0", "完成課程分析後，在上方輸入問題，例如「GMM 背景相減怎麼更新？」")
+        self.tutor_text.configure(state="disabled")
+        self._tutor_link_count = 0
+
+    def _ask_tutor(self) -> None:
+        question = self.tutor_question_var.get().strip()
+        if not question or (self.tutor_worker and self.tutor_worker.is_alive()):
+            return
+        project_dir = Path(self.output_dir_var.get().strip()).expanduser()
+        if not (project_dir / "transcripts").exists():
+            messagebox.showinfo("家教問答", "這個專案還沒有逐字稿，請先完成課程分析。")
+            return
+        client = OpenAICompatibleClient(
+            self.endpoint_var.get().strip(),
+            self.llm_model_var.get().strip(),
+            self.api_key_var.get().strip(),
+        )
+        language = self.output_language_var.get().strip() or "繁體中文"
+        self.tutor_ask_button.configure(text="思考中…", state="disabled")
+        self.tutor_status_var.set("正在檢索課程資料並產生回答…")
+
+        def worker() -> None:
+            try:
+                index = self._tutor_knowledge_index(project_dir, client)
+                answer = answer_question(question, index, client, language)
+                log_answer(project_dir, answer)
+                self.events.put(("tutor_answer", answer))
+            except Exception as exc:  # noqa: BLE001 - surface provider errors in the UI
+                self.events.put(("tutor_error", str(exc)))
+
+        self.tutor_worker = threading.Thread(target=worker, daemon=True)
+        self.tutor_worker.start()
+
+    def _tutor_knowledge_index(
+        self, project_dir: Path, client: OpenAICompatibleClient
+    ) -> KnowledgeIndex:
+        report_path = project_dir / "report.json"
+        mtime = report_path.stat().st_mtime_ns if report_path.exists() else 0
+        key = (str(project_dir.resolve()), mtime)
+        if self.tutor_index is not None and self.tutor_index_key == key:
+            return self.tutor_index
+        chunks = build_knowledge_chunks(project_dir)
+        embedder = OpenAICompatibleEmbedder(client)
+        index: KnowledgeIndex | None = None
+        if embedder.connect():
+            try:
+                index = KnowledgeIndex(chunks, embedder, project_dir / "cache")
+            except Exception:  # noqa: BLE001 - fall back to keyword retrieval
+                index = None
+        if index is None:
+            index = KnowledgeIndex(chunks)
+        self.tutor_index, self.tutor_index_key = index, key
+        return index
+
+    def _show_tutor_answer(self, answer: TutorAnswer) -> None:
+        self.tutor_ask_button.configure(text="提問", state="normal")
+        index = self.tutor_index
+        retrieval = "向量＋關鍵字" if index and index.has_vectors else "僅關鍵字（找不到 embedding 模型）"
+        count = len(index.chunks) if index else 0
+        self.tutor_status_var.set(f"知識庫 {count} 段｜檢索方式：{retrieval}")
+        self.tutor_question_var.set("")
+        text = self.tutor_text
+        text.configure(state="normal")
+        if self._tutor_link_count == 0 and not text.tag_ranges("question"):
+            text.delete("1.0", "end")
+        text.insert("end", f"問：{answer.question}\n", ("question",))
+        text.insert("end", f"{answer.answer}\n")
+        for citation in answer.citations:
+            label = f"[{citation.number}] {citation.chunk.location}"
+            link = citation.chunk.link
+            if link:
+                tag = f"link-{self._tutor_link_count}"
+                self._tutor_link_count += 1
+                text.insert("end", label, ("link", tag))
+                text.tag_bind(tag, "<Button-1>", lambda _event, url=link: webbrowser.open(url))
+                text.tag_bind(tag, "<Enter>", lambda _event: text.configure(cursor="hand2"))
+                text.tag_bind(tag, "<Leave>", lambda _event: text.configure(cursor=""))
+                text.insert("end", "\n")
+            else:
+                text.insert("end", f"{label}\n", ("muted",))
+        if answer.removed_citations:
+            removed = ", ".join(str(number) for number in answer.removed_citations)
+            text.insert("end", f"已移除不存在的出處：{removed}\n", ("muted",))
+        text.insert("end", "\n")
+        text.configure(state="disabled")
+        text.see("end")
+
+    def _show_tutor_error(self, detail: str) -> None:
+        self.tutor_ask_button.configure(text="提問", state="normal")
+        self.tutor_status_var.set("回答失敗")
+        messagebox.showerror("家教問答失敗", detail)
 
     def _setting_entry(
         self, parent: ttk.Frame, row: int, label: str, variable: tk.StringVar
@@ -1567,6 +1708,11 @@ class ExamCueApp(AppTk):
                     self._show_llm_test_error(str(payload))
                 elif event == "urls_expanded":
                     self._show_expanded_urls(payload)
+                elif event == "tutor_answer":
+                    assert isinstance(payload, TutorAnswer)
+                    self._show_tutor_answer(payload)
+                elif event == "tutor_error":
+                    self._show_tutor_error(str(payload))
         except queue.Empty:
             pass
         self.after(150, self._poll_events)
