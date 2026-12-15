@@ -146,9 +146,7 @@ def build_knowledge_chunks(project_dir: Path) -> list[KnowledgeChunk]:
             text = str(chunk.get("text") or "").strip()
             if text:
                 name = str(chunk.get("source") or "教材")
-                chunks.append(
-                    KnowledgeChunk(f"material:{index}", "material", name, name, text)
-                )
+                chunks.append(KnowledgeChunk(f"material:{index}", "material", name, name, text))
 
     for index, cue in enumerate(report.get("cues", [])):
         source_id = str(cue.get("source_id") or "")
@@ -171,9 +169,7 @@ def build_knowledge_chunks(project_dir: Path) -> list[KnowledgeChunk]:
     return chunks
 
 
-def _transcript_chunks(
-    path: Path, source_id: str, title: str, url: str
-) -> list[KnowledgeChunk]:
+def _transcript_chunks(path: Path, source_id: str, title: str, url: str) -> list[KnowledgeChunk]:
     segments: list[dict] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -330,17 +326,14 @@ class KnowledgeIndex:
             if not overlap:
                 continue
             score = sum(
-                math.log((total + 1) / (self._document_frequency[term] + 1)) + 1
-                for term in overlap
+                math.log((total + 1) / (self._document_frequency[term] + 1)) + 1 for term in overlap
             )
             scored.append((score / math.sqrt(max(len(terms), 1)), index))
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [index for _score, index in scored[:limit]]
 
 
-def _build_vector_index(
-    chunks: list[KnowledgeChunk], embedder: Embedder, cache_dir: Path | None
-):
+def _build_vector_index(chunks: list[KnowledgeChunk], embedder: Embedder, cache_dir: Path | None):
     import faiss  # imported lazily: keyword-only use never loads it
 
     hashes = [hashlib.sha256(chunk.text.encode("utf-8")).hexdigest() for chunk in chunks]
@@ -409,9 +402,7 @@ def answer_question(
     citations = [Citation(number, retrieved[number - 1]) for number in result.valid]
     if not answer or (sufficient and not citations):
         # An answer that claims support but cites nothing real is not trustworthy.
-        return TutorAnswer(
-            question, INSUFFICIENT_ANSWER, False, [], result.removed, retrieved
-        )
+        return TutorAnswer(question, INSUFFICIENT_ANSWER, False, [], result.removed, retrieved)
     if not sufficient:
         return TutorAnswer(question, result.text, False, [], result.removed, retrieved)
     return TutorAnswer(question, result.text, True, citations, result.removed, retrieved)
@@ -455,12 +446,10 @@ def log_answer(project_dir: Path, answer: TutorAnswer) -> None:
         "answer": answer.answer,
         "sufficient": answer.sufficient,
         "citations": [
-            {"number": citation.number, **citation.chunk.to_dict()}
-            for citation in answer.citations
+            {"number": citation.number, **citation.chunk.to_dict()} for citation in answer.citations
         ],
         "removed_citations": answer.removed_citations,
         "retrieved": [chunk.chunk_id for chunk in answer.retrieved],
     }
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-

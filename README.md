@@ -118,6 +118,7 @@ LLM 語意判斷（失敗時使用保守規則式備援）
 | Reflection 出題審查 | 已完成 | 出題者 → 審查者 → 最多 2 輪修正或淘汰，記錄審查結果 |
 | RAG 家教問答 | 已完成 | EmbeddingGemma＋FAISS＋關鍵字混合檢索、引用檢查、可跳轉時間戳 |
 | 弱點追蹤與複習 | 已完成 | 作答紀錄、答錯率／久未複習排序、答錯找講解片段、針對弱點再出題 |
+| 成效評估工具 | 已完成 | 考點 P/R、Hit@5、Reflection 前後比較、RAG 正確率；標準答案需人工標記 |
 | Speaker diarization | 預留接口 | 目前仍將全部語音視為老師 |
 
 ## 系統需求
@@ -538,6 +539,31 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup_cuda.ps1
 3. **報告中的分析方式**：若大量標示「規則式備援」，代表 LLM 對那些片段沒有產生可用結果。
 
 ExamCue 刻意避免把每一句技術內容都誤判為考點，因此證據不足時會傾向不輸出。
+
+## 成效評估
+
+`scripts/evaluate.py` 針對一個已分析完成的專案產生評估，所有檔案寫入
+`<專案>/eval/`。需要呼叫模型的步驟使用與 App 相同的 LLM server（`--endpoint`、
+`--model`、`--api-key`，或自動偵測 LM Studio／Ollama），腳本本身不載入任何模型。
+
+```powershell
+python scripts/evaluate.py init projects\我的課程
+```
+
+`init` 會產生兩個要手動填寫的標準答案檔：`cue_gold.json`（挑 2–3 部影片，列出老師
+真正給的考點與時間）與 `questions.json`（約 20 個學生問題，以及答案在影片的哪一段或
+哪份教材）。填好後依序執行：
+
+| 指令 | 評估項目 | 指標 |
+| --- | --- | --- |
+| `cues` | 考點抓得準不準 | Precision、Recall、F1、類別一致數；漏抓／多抓明細寫入 `cues_detail.md` |
+| `retrieval` | 檢索方法比較 | 純關鍵字、純向量、向量＋關鍵字的 Hit@5 與 MRR |
+| `reflection` → 標記 → `reflection --score` | Reflection 有沒有幫助 | 同一批考點（預設 30 個）各出一次「沒有審查」與「有審查」，打亂後隱藏條件寫入 `reflection_sheet.csv`；`label` 填 `ok`、`wrong`、`ambiguous`、`bad_distractor` 或 `unsupported`，計算兩組的問題比例 |
+| `rag` → 標記 → `rag --score` | RAG 回答是否可信 | 回答寫入 `rag_sheet.csv`；`answer_label` 填 `correct`／`partial`／`wrong`，`citation_label` 填 `correct`／`incorrect`。`citation_auto` 已自動比對每個出處是否落在標準答案的時間範圍 |
+| `summary` | 彙整 | 把已完成的結果整理成 `results.md` |
+
+考點與出處比對的時間容許誤差預設為 ±15 秒（`--tolerance`）。CSV 以含 BOM 的 UTF-8
+儲存，可直接用 Excel 開啟標記。
 
 ## 開發與測試
 
