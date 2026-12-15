@@ -213,3 +213,32 @@ def test_cli_init_cues_and_summary(tmp_path: Path, capsys: pytest.CaptureFixture
     assert results["cues"]["precision"] == 1.0 and results["cues"]["recall"] == 1.0
     assert "| 100.0% | 100.0% |" in (tmp_path / "eval" / "results.md").read_text(encoding="utf-8")
     capsys.readouterr()
+
+
+def test_gold_with_alternative_locations_matches_any_of_them(tmp_path: Path) -> None:
+    from examcue.evaluation import load_cue_gold
+
+    path = tmp_path / "cue_gold.json"
+    path.write_text(
+        json.dumps(
+            {
+                "sources": ["v1", "v2"],
+                "cues": [
+                    {
+                        "source_id": "v1",
+                        "start": "10:00",
+                        "end": "10:30",
+                        "also": [{"source_id": "v2", "start": "02:00", "end": "02:20"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sources, gold = load_cue_gold(path)
+
+    score = score_cues([_cue("Taught again", 125, source="v2")], gold, sources)
+
+    assert score.true_positives == 1
+    question = GoldQuestion("q", "v1", 600, 630, also=gold[0].also)
+    assert chunk_answers(KnowledgeChunk("x", "transcript", "v2", "L", "t", 110, 200), question)

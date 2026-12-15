@@ -23,6 +23,22 @@ PROBLEM_LABELS = {"wrong", "ambiguous", "bad_distractor", "unsupported"}
 ANSWER_LABELS = {"correct", "partial", "wrong"}
 
 
+Span = tuple[str, float, float]
+
+
+def _extra_spans(item: dict) -> list[Span]:
+    """Other places the same point is taught, from an optional ``also`` list."""
+    spans: list[Span] = []
+    for extra in item.get("also") or []:
+        start = parse_time(extra["start"])
+        spans.append((str(extra["source_id"]), start, parse_time(extra.get("end", start))))
+    return spans
+
+
+def _overlaps(span: Span, source_id: str, start: float, end: float, tolerance: float) -> bool:
+    return span[0] == source_id and start <= span[2] + tolerance and end >= span[1] - tolerance
+
+
 def parse_time(value: object) -> float:
     if isinstance(value, (int, float)):
         return float(value)
@@ -42,6 +58,11 @@ class GoldCue:
     end: float
     kind: str = ""
     note: str = ""
+    also: list[Span] = field(default_factory=list)
+
+    @property
+    def spans(self) -> list[Span]:
+        return [(self.source_id, self.start, self.end), *self.also]
 
 
 @dataclass(slots=True)
@@ -79,11 +100,12 @@ def load_cue_gold(path: Path) -> tuple[set[str], list[GoldCue]]:
             parse_time(item.get("end", item["start"])),
             str(item.get("kind") or ""),
             str(item.get("note") or ""),
+            _extra_spans(item),
         )
         for item in payload.get("cues", [])
     ]
     sources = {str(value) for value in payload.get("sources", [])} or {
-        cue.source_id for cue in cues
+        span[0] for cue in cues for span in cue.spans
     }
     return sources, cues
 
@@ -94,16 +116,21 @@ def score_cues(
     labelled_sources: set[str],
     tolerance: float = DEFAULT_TOLERANCE,
 ) -> CueScore:
-    """One-to-one matching by source and overlapping time (with ``tolerance`` seconds)."""
+    """One-to-one matching by source and overlapping time (with ``tolerance`` seconds).
+
+    A gold cue taught in several places (``also``) matches a system cue at any of them.
+    """
     candidates = [cue for cue in system if cue.source_id in labelled_sources]
     pairs: list[tuple[float, int, int]] = []
     for system_index, cue in enumerate(candidates):
         for gold_index, label in enumerate(gold):
-            if cue.source_id != label.source_id:
-                continue
-            if cue.start > label.end + tolerance or cue.end < label.start - tolerance:
-                continue
-            pairs.append((abs(cue.start - label.start), system_index, gold_index))
+            distances = [
+                abs(cue.start - span[1])
+                for span in label.spans
+                if _overlaps(span, cue.source_id, cue.start, cue.end, tolerance)
+            ]
+            if distances:
+                pairs.append((min(distances), system_index, gold_index))
     used_system: set[int] = set()
     used_gold: set[int] = set()
     matches: list[tuple[ExamCue, GoldCue]] = []
@@ -135,6 +162,7 @@ class GoldQuestion:
     start: float = 0.0
     end: float = 0.0
     material: str = ""
+    also: list[Span] = field(default_factory=list)
 
 
 def load_question_gold(path: Path) -> list[GoldQuestion]:
@@ -152,6 +180,7 @@ def load_question_gold(path: Path) -> list[GoldQuestion]:
                 start,
                 parse_time(item.get("end", start)),
                 str(item.get("material") or ""),
+                _extra_spans(item),
             )
         )
     return questions
@@ -163,10 +192,13 @@ def chunk_answers(
     """Whether a retrieved chunk is the place the gold answer lives."""
     if gold.material:
         return chunk.kind == "material" and chunk.source_id == gold.material
-    if chunk.start is None or chunk.source_id != gold.source_id:
+    if chunk.start is None:
         return False
     chunk_end = chunk.end if chunk.end is not None else chunk.start
-    return chunk.start <= gold.end + tolerance and chunk_end >= gold.start - tolerance
+    spans = [(gold.source_id, gold.start, gold.end), *gold.also]
+    return any(
+        _overlaps(span, chunk.source_id, chunk.start, chunk_end, tolerance) for span in spans
+    )
 
 
 def hit_at_k(
