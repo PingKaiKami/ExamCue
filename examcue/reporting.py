@@ -134,15 +134,25 @@ def render_markdown(report: AnalysisReport) -> str:
         lines.extend(["## 處理警告", ""])
         lines.extend(f"- {warning}" for warning in dict.fromkeys(report.warnings))
         lines.append("")
-    if report.quiz_questions:
-        lines.extend(
-            [
-                "## 練習題",
-                "",
-                f"已依考點產生 {len(report.quiz_questions)} 題四選一題目，詳見 `quiz.md`。",
-                "",
-            ]
-        )
+    if report.quiz_questions or report.quiz_reviews:
+        lines.extend(["## 練習題", ""])
+        if report.quiz_questions:
+            lines.append(
+                f"已依考點產生 {len(report.quiz_questions)} 題四選一題目，詳見 `quiz.md`。"
+            )
+        if report.quiz_reviews:
+            rejected = sum(1 for review in report.quiz_reviews if review.verdict != "pass")
+            revised = sum(
+                1
+                for review in report.quiz_reviews
+                if review.verdict == "pass" and review.revisions
+            )
+            lines.append(
+                f"每題均經審查者檢查：通過 {len(report.quiz_reviews) - rejected} 題"
+                f"（其中 {revised} 題經修正後通過），淘汰 {rejected} 題；"
+                "淘汰原因詳見 `quiz_review.json`。"
+            )
+        lines.append("")
     return "\n".join(lines)
 
 

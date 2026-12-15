@@ -368,14 +368,16 @@ class ExamCuePipeline:
         if self.config.generate_quiz and self.config.use_llm and deduplicated_cues:
             try:
                 self.progress("正在依考點生成選擇題…")
-                report.quiz_questions = generate_quiz(
+                quiz = generate_quiz(
                     deduplicated_cues,
                     analyzer.client,
                     self.config.output_language,
                     self.config.max_quiz_questions,
                     self.cache_dir,
                 )
-                write_quiz(report.quiz_questions, self.config.project_dir)
+                report.quiz_questions = quiz.questions
+                report.quiz_reviews = quiz.reviews
+                write_quiz(report.quiz_questions, self.config.project_dir, report.quiz_reviews)
             except Exception as exc:  # noqa: BLE001 - report remains useful without quiz
                 report.warnings.append(f"選擇題生成失敗：{exc}")
         self._metrics["phase_seconds"]["quiz_generation"] = round(
@@ -399,6 +401,9 @@ class ExamCuePipeline:
             bool(item.description) for item in visual_observations
         )
         self._metrics["quiz_question_count"] = len(report.quiz_questions)
+        self._metrics["quiz_rejected_count"] = sum(
+            1 for review in report.quiz_reviews if review.verdict != "pass"
+        )
         self._metrics["sources"] = source_records
         self._metrics["llm"] = {
             "enabled": self.config.use_llm,

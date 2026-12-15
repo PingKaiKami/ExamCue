@@ -67,6 +67,26 @@ class QuizQuestion:
 
 
 @dataclass(slots=True)
+class QuizReview:
+    """Outcome of the writer/reviewer loop for one cue.
+
+    ``verdict`` is ``pass`` when the question entered the quiz and ``reject`` otherwise.
+    ``history`` keeps every reviewer round (draft, verdict, reason) for later statistics.
+    """
+
+    cue_title: str
+    source_id: str
+    start: float
+    verdict: str
+    reason: str
+    revisions: int = 0
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
 class ExamCue:
     kind: CueKind
     title: str
@@ -99,6 +119,7 @@ class AnalysisReport:
     visual_observations: list[VisualObservation] = field(default_factory=list)
     reference_documents: list[dict[str, Any]] = field(default_factory=list)
     quiz_questions: list[QuizQuestion] = field(default_factory=list)
+    quiz_reviews: list[QuizReview] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -110,4 +131,5 @@ class AnalysisReport:
             "visual_observations": [item.to_dict() for item in self.visual_observations],
             "reference_documents": self.reference_documents,
             "quiz_questions": [question.to_dict() for question in self.quiz_questions],
+            "quiz_reviews": [review.to_dict() for review in self.quiz_reviews],
         }

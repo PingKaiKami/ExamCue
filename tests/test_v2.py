@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from examcue.analysis import CueAnalyzer, _relevant_reference_context
 from examcue.domain import CueKind, ExamCue, MediaItem, TranscriptSegment, VisualObservation
-from examcue.quiz import generate_quiz
+from examcue.quiz import MAX_REVISIONS, REVIEW_SYSTEM_PROMPT, generate_quiz
 from examcue.references import load_reference_corpus, retrieve_reference_context
 from examcue.vision import capture_periodic_frames, describe_frames
 
@@ -137,6 +137,8 @@ def test_quiz_generation_keeps_source_metadata() -> None:
     class FakeClient:
         def complete_json(self, prompt: str, system: str, max_tokens: int) -> list[dict]:
             assert "Focal length" in prompt
+            if system == REVIEW_SYSTEM_PROMPT:
+                return [{"v": "pass", "r": ""}]
             return [
                 {
                     "q": "What controls field of view?",
@@ -147,9 +149,10 @@ def test_quiz_generation_keeps_source_metadata() -> None:
                 }
             ]
 
-    questions = generate_quiz([_cue()], FakeClient(), "English", 10)  # type: ignore[arg-type]
-    assert questions[0].answer_index == 0
-    assert questions[0].source_title == "Lesson 1"
+    quiz = generate_quiz([_cue()], FakeClient(), "English", 10)  # type: ignore[arg-type]
+    assert quiz.questions[0].answer_index == 0
+    assert quiz.questions[0].source_title == "Lesson 1"
+    assert quiz.reviews[0].verdict == "pass"
 
 
 def test_quiz_generation_isolates_each_cue() -> None:
@@ -157,6 +160,8 @@ def test_quiz_generation_isolates_each_cue() -> None:
 
     class FakeClient:
         def complete_json(self, prompt: str, system: str, max_tokens: int) -> list[dict]:
+            if system == REVIEW_SYSTEM_PROMPT:
+                return [{"v": "pass", "r": ""}]
             prompts.append(prompt)
             title = "Focal length" if "Focal length" in prompt else "ISO"
             return [
@@ -173,12 +178,117 @@ def test_quiz_generation_isolates_each_cue() -> None:
     second.title = "ISO"
     second.summary = "ISO controls sensor sensitivity."
     second.evidence = "This will be on the exam: ISO controls sensor sensitivity."
-    questions = generate_quiz([_cue(), second], FakeClient(), "English", 10)  # type: ignore[arg-type]
+    quiz = generate_quiz([_cue(), second], FakeClient(), "English", 10)  # type: ignore[arg-type]
 
-    assert len(questions) == 2
+    assert len(quiz.questions) == 2
     assert len(prompts) == 2
     assert "ISO" not in prompts[0]
     assert "Focal length" not in prompts[1]
+
+
+_DRAFT = {
+    "q": "What controls field of view?",
+    "o": ["Focal length", "ISO", "Codec", "Bitrate"],
+    "a": 0,
+    "e": "The verified cue states this relationship.",
+    "i": 0,
+}
+
+
+class ScriptedClient:
+    """Writer and reviewer fake: replies are consumed in order per role."""
+
+    def __init__(self, drafts: list, verdicts: list) -> None:
+        self.drafts = list(drafts)
+        self.verdicts = list(verdicts)
+        self.writer_prompts: list[str] = []
+
+    def complete_json(self, prompt: str, system: str, max_tokens: int) -> list[dict]:
+        if system == REVIEW_SYSTEM_PROMPT:
+            reply = self.verdicts.pop(0)
+        else:
+            self.writer_prompts.append(prompt)
+            reply = self.drafts.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def test_quiz_review_sends_feedback_back_to_writer() -> None:
+    fixed = dict(_DRAFT, o=["Focal length", "ISO", "Shutter speed", "Bitrate"])
+    client = ScriptedClient(
+        drafts=[[_DRAFT], [fixed]],
+        verdicts=[[{"v": "revise", "r": "Codec is an obvious giveaway"}], [{"v": "pass"}]],
+    )
+
+    quiz = generate_quiz([_cue()], client, "English", 10)  # type: ignore[arg-type]
+
+    assert quiz.questions[0].options[2] == "Shutter speed"
+    assert "Codec is an obvious giveaway" in client.writer_prompts[1]
+    review = quiz.reviews[0]
+    assert (review.verdict, review.revisions, len(review.history)) == ("pass", 1, 2)
+
+
+def test_quiz_review_rejects_and_records_reason() -> None:
+    client = ScriptedClient(
+        drafts=[[_DRAFT]],
+        verdicts=[[{"v": "reject", "r": "two options are correct"}]],
+    )
+
+    quiz = generate_quiz([_cue()], client, "English", 10)  # type: ignore[arg-type]
+
+    assert quiz.questions == []
+    assert quiz.reviews[0].verdict == "reject"
+    assert quiz.reviews[0].reason == "two options are correct"
+
+
+def test_quiz_review_gives_up_after_max_revisions() -> None:
+    client = ScriptedClient(
+        drafts=[[_DRAFT]] * (MAX_REVISIONS + 1),
+        verdicts=[[{"v": "revise", "r": "answer not in evidence"}]] * (MAX_REVISIONS + 1),
+    )
+
+    quiz = generate_quiz([_cue()], client, "English", 10)  # type: ignore[arg-type]
+
+    assert quiz.questions == []
+    assert len(client.writer_prompts) == MAX_REVISIONS + 1
+    assert quiz.reviews[0].verdict == "reject"
+    assert "answer not in evidence" in quiz.reviews[0].reason
+
+
+def test_quiz_invalid_draft_format_is_sent_back_for_revision() -> None:
+    broken = dict(_DRAFT, o=["Focal length", "ISO", "ISO", "Bitrate"])
+    client = ScriptedClient(drafts=[[broken], [_DRAFT]], verdicts=[[{"v": "pass"}]])
+
+    quiz = generate_quiz([_cue()], client, "English", 10)  # type: ignore[arg-type]
+
+    assert len(quiz.questions) == 1
+    assert "four distinct options" in client.writer_prompts[1]
+
+
+def test_quiz_reviewer_failure_keeps_question_out() -> None:
+    client = ScriptedClient(drafts=[[_DRAFT]], verdicts=[TimeoutError("slow model")])
+
+    quiz = generate_quiz([_cue()], client, "English", 10)  # type: ignore[arg-type]
+
+    assert quiz.questions == []
+    assert quiz.reviews[0].reason.startswith("reviewer error")
+
+
+def test_quiz_without_review_and_with_separate_reviewer() -> None:
+    unreviewed = generate_quiz(
+        [_cue()], ScriptedClient([[_DRAFT]], []), "English", 10, review=False  # type: ignore[arg-type]
+    )
+    assert len(unreviewed.questions) == 1
+    assert unreviewed.reviews == []
+
+    writer = ScriptedClient([[_DRAFT]], [])
+    reviewer = ScriptedClient([], [[{"v": "pass"}]])
+    reviewed = generate_quiz(
+        [_cue()], writer, "English", 10, reviewer_client=reviewer  # type: ignore[arg-type]
+    )
+    assert len(reviewed.questions) == 1
+    assert reviewer.verdicts == []
 
 
 def test_visual_description_deduplicates_identical_frames(tmp_path: Path) -> None:
@@ -210,3 +320,17 @@ def test_visual_description_deduplicates_identical_frames(tmp_path: Path) -> Non
     assert client.calls == 1
     assert observations[0].description == observations[1].description
     assert repeated[0].description == repeated[1].description
+
+
+def test_quiz_cache_restores_questions_and_reviews(tmp_path: Path) -> None:
+    class Client(ScriptedClient):
+        status = None
+        requested_endpoint = "http://localhost"
+        requested_model = "writer"
+
+    first = generate_quiz(
+        [_cue()], Client([[_DRAFT]], [[{"v": "pass"}]]), "English", 10, tmp_path  # type: ignore[arg-type]
+    )
+    cached = generate_quiz([_cue()], Client([], []), "English", 10, tmp_path)  # type: ignore[arg-type]
+
+    assert cached == first
