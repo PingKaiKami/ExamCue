@@ -780,3 +780,12 @@ class OpenAICompatibleClientTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_bare_json_object_replies_are_wrapped_for_single_record_prompts() -> None:
+    from examcue.analysis import _extract_json_array
+
+    assert _extract_json_array('{\n  "v": "pass",\n  "r": ""\n}') == [{"v": "pass", "r": ""}]
+    assert _extract_json_array('{"a": "answer [1]", "s": true}') == [{"a": "answer [1]", "s": True}]
+    assert _extract_json_array('{"cues": [{"k": "explicit"}]}') == [{"k": "explicit"}]
+    assert _extract_json_array('{"other": 1}') == []

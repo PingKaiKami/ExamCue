@@ -269,7 +269,15 @@ def build_reflection_sheet(
             "revised": sum(
                 1 for item in result.reviews if item.verdict == "pass" and item.revisions
             ),
-            "rejected": sum(1 for item in result.reviews if item.verdict != "pass"),
+            # A writer that declines a thin cue is not the reviewer rejecting a question.
+            "declined": sum(
+                1 for item in result.reviews if item.reason.startswith("writer declined")
+            ),
+            "rejected": sum(
+                1
+                for item in result.reviews
+                if item.verdict != "pass" and not item.reason.startswith("writer declined")
+            ),
         }
         for question in result.questions:
             cue = by_title.get((question.source_id, question.cue_title))

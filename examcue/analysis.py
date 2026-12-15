@@ -1099,7 +1099,10 @@ def _extract_json_array(content: str) -> list[dict]:
         if not value:
             raise
     if isinstance(value, dict):
-        value = [value] if "kind" in value or "k" in value else value.get("cues", [])
+        # Models often answer a one-item request with a bare object instead of an array:
+        # a cue (kind/k), a quiz draft (q), a review verdict (v) or a tutor answer (a).
+        single_record_keys = {"kind", "k", "q", "v", "a"}
+        value = [value] if single_record_keys & value.keys() else value.get("cues", [])
     if not isinstance(value, list):
         raise TypeError("模型沒有回傳 JSON array")
     return [record for record in value if isinstance(record, dict)]
