@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from examcue.analysis import CueAnalyzer, _relevant_reference_context
 from examcue.domain import CueKind, ExamCue, MediaItem, TranscriptSegment, VisualObservation
-from examcue.quiz import MAX_REVISIONS, REVIEW_SYSTEM_PROMPT, generate_quiz
+from examcue.quiz import CONTEXT_CHARS, MAX_REVISIONS, REVIEW_SYSTEM_PROMPT, generate_quiz
 from examcue.references import load_reference_corpus, retrieve_reference_context
 from examcue.vision import capture_periodic_frames, describe_frames
 
@@ -334,3 +334,56 @@ def test_quiz_cache_restores_questions_and_reviews(tmp_path: Path) -> None:
     cached = generate_quiz([_cue()], Client([], []), "English", 10, tmp_path)  # type: ignore[arg-type]
 
     assert cached == first
+
+
+def test_writer_and_reviewer_see_the_transcript_around_the_cue(tmp_path: Path) -> None:
+    import json
+
+    lines = [
+        {"meta": {"language": "en"}},
+        {"start": 0.0, "end": 5.0, "text": "Welcome to the lecture."},
+        {"start": 6.0, "end": 11.0, "text": "A wider focal length gives a narrower view."},
+        {"start": 20.0, "end": 25.0, "text": "Remember the lens formula."},
+        {"start": 200.0, "end": 205.0, "text": "Unrelated later topic."},
+    ]
+    (tmp_path / "lesson-1.jsonl").write_text(
+        "\n".join(json.dumps(line) for line in lines), encoding="utf-8"
+    )
+    client = ScriptedClient(drafts=[[_DRAFT]], verdicts=[[{"v": "pass"}]])
+    review_prompts: list[str] = []
+    verdict = client.complete_json
+
+    def recording(prompt: str, system: str, max_tokens: int) -> list[dict]:
+        if system == REVIEW_SYSTEM_PROMPT:
+            review_prompts.append(prompt)
+        return verdict(prompt, system, max_tokens)
+
+    client.complete_json = recording  # type: ignore[method-assign]
+
+    quiz = generate_quiz(
+        [_cue()], client, "English", 10, transcript_dir=tmp_path  # type: ignore[arg-type]
+    )
+
+    assert len(quiz.questions) == 1
+    assert "narrower view" in client.writer_prompts[0]
+    assert "lens formula" in client.writer_prompts[0]
+    assert "Unrelated later topic" not in client.writer_prompts[0]
+    assert "narrower view" in review_prompts[0]
+
+
+def test_context_keeps_the_segments_nearest_the_cue(tmp_path: Path) -> None:
+    import json
+
+    from examcue.quiz import cue_contexts
+
+    near = {"start": 14.0, "end": 16.0, "text": "near " * 100}
+    far = {"start": 70.0, "end": 76.0, "text": "far " * (CONTEXT_CHARS // 4)}
+    (tmp_path / "lesson-1.jsonl").write_text(
+        "\n".join(json.dumps(line) for line in (near, far)), encoding="utf-8"
+    )
+
+    context = next(iter(cue_contexts([_cue()], tmp_path).values()))
+
+    assert context.startswith("near")
+    assert "far" not in context
+    assert len(context) <= CONTEXT_CHARS

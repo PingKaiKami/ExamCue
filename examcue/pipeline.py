@@ -374,6 +374,7 @@ class ExamCuePipeline:
                     self.config.output_language,
                     self.config.max_quiz_questions,
                     self.cache_dir,
+                    transcript_dir=self.config.project_dir / "transcripts",
                 )
                 report.quiz_questions = quiz.questions
                 report.quiz_reviews = quiz.reviews

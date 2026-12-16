@@ -215,6 +215,7 @@ def generate_review_questions(
         max_questions=len(cues),
         cache_dir=project_dir / "cache",
         previous_questions=existing,
+        transcript_dir=project_dir / "transcripts",
     )
     if result.questions:
         path = project_dir / REVIEW_QUIZ_FILE

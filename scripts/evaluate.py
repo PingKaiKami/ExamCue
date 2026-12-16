@@ -204,7 +204,11 @@ def _reflection(args: argparse.Namespace, eval_dir: Path) -> int:
         print(f"{sheet} exists; label it and run with --score, or delete it to regenerate")
         return 1
     rows, key = build_reflection_sheet(
-        load_cues(args.project), _client(args), args.language, args.count
+        load_cues(args.project),
+        _client(args),
+        args.language,
+        args.count,
+        transcript_dir=args.project / "transcripts",
     )
     write_sheet(sheet, rows, REFLECTION_COLUMNS)
     atomic_write_json(key_path, key)

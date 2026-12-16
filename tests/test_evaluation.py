@@ -131,6 +131,7 @@ def test_reflection_sheet_hides_conditions_and_scores_labels(tmp_path: Path) -> 
     assert all("condition" not in row for row in rows)
     assert key["stats"]["reviewed"]["rejected"] == 1
     assert key["stats"]["reviewed"]["declined"] == 0
+    assert key["stats"]["baseline"]["declined"] == 0
     sheet = tmp_path / "reflection_sheet.csv"
     write_sheet(sheet, rows, REFLECTION_COLUMNS)
     labelled = read_sheet(sheet)

@@ -255,6 +255,7 @@ def build_reflection_sheet(
     output_language: str,
     count: int = 30,
     seed: int = 0,
+    transcript_dir: Path | None = None,
 ) -> tuple[list[dict], dict]:
     """Same cues, two conditions, shuffled so the labeller cannot tell which is which."""
     selected = sorted(cues, key=lambda cue: -cue.confidence)[:count]
@@ -262,7 +263,9 @@ def build_reflection_sheet(
     rows: list[dict] = []
     stats: dict[str, dict] = {}
     for condition, review in (("baseline", False), ("reviewed", True)):
-        result = generate_quiz(selected, client, output_language, count, review=review)
+        result = generate_quiz(
+            selected, client, output_language, count, review=review, transcript_dir=transcript_dir
+        )
         stats[condition] = {
             "cues": len(selected),
             "questions": len(result.questions),
@@ -270,9 +273,13 @@ def build_reflection_sheet(
                 1 for item in result.reviews if item.verdict == "pass" and item.revisions
             ),
             # A writer that declines a thin cue is not the reviewer rejecting a question.
+            # Without a reviewer no outcomes are recorded: every cue without a question was
+            # declined (or never produced a well-formed draft) by the writer.
             "declined": sum(
                 1 for item in result.reviews if item.reason.startswith("writer declined")
-            ),
+            )
+            if review
+            else len(selected) - len(result.questions),
             "rejected": sum(
                 1
                 for item in result.reviews
